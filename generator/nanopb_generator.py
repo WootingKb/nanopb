@@ -1770,6 +1770,43 @@ def check_recursive_dependencies(message, all_messages, root = None):
 
     return False
 
+def _msg_init_default_is_zero(msg, dependencies, _seen=None):
+    '''True iff T_init_default brace-initialiser is all zero bytes.
+
+    Walks submessage and enum types transitively: if any field has a non-zero
+    proto default, or recurses into a submessage with one, we return False.
+    Used to decide whether `T_init_default_s(target)` can be a plain memset
+    (no PROGMEM blob needed) or must do memcpy_P from a const default.
+    '''
+    if _seen is None:
+        _seen = set()
+    name = str(msg.name)
+    if name in _seen:
+        return True  # circular ref: assume zero, the cycle is itself a leaf
+    _seen = _seen | {name}
+
+    if msg.default_value(dependencies):
+        return False
+
+    for field in msg.fields:
+        if field.pbtype in ('MESSAGE', 'MSG_W_CB'):
+            sub = dependencies.get(str(field.ctype))
+            if sub is None:
+                # Type not in deps (likely an external import). Be safe.
+                return False
+            if not _msg_init_default_is_zero(sub, dependencies, _seen):
+                return False
+        elif field.pbtype in ('ENUM', 'UENUM'):
+            # Brace init uses _T_MIN. If the enum's MIN value is non-zero,
+            # the init is not all-zero bytes.
+            enum = dependencies.get(str(field.ctype))
+            if enum is not None and getattr(enum, 'values', None):
+                min_val = min(v for _, v in enum.values)
+                if min_val != 0:
+                    return False
+    return True
+
+
 def sort_dependencies(messages):
     '''Sort a list of Messages based on dependencies.'''
 
@@ -2112,7 +2149,17 @@ class ProtoFile:
             yield '/* Initializer values for message structs */\n'
             for msg in self.messages:
                 identifier = Globals.naming_style.define_name('%s_init_default' % msg.name)
-                yield '#define %-40s %s\n' % (identifier, msg.get_initializer(False))
+                # If T_init_default would be all zeros, emit `{0}` instead of
+                # the explicit nested form. AVR-GCC's xmega linker script
+                # merges .rodata into .data; the explicit nested form forces
+                # GCC to emit a .rodata blob and memcpy from it at every
+                # `T x = T_init_default;` site (so the zeros end up in SRAM).
+                # `{0}` lets GCC emit a direct st-zero loop instead.
+                if _msg_init_default_is_zero(msg, self.dependencies):
+                    initializer = '{0}'
+                else:
+                    initializer = msg.get_initializer(False)
+                yield '#define %-40s %s\n' % (identifier, initializer)
                 unmangledName = self.manglenames.unmangle(msg.name)
                 if unmangledName:
                     unmangledIdentifier = Globals.naming_style.define_name('%s_init_default' % unmangledName)
