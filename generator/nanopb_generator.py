@@ -2149,14 +2149,16 @@ class ProtoFile:
             yield '/* Initializer values for message structs */\n'
             for msg in self.messages:
                 identifier = Globals.naming_style.define_name('%s_init_default' % msg.name)
-                # If T_init_default would be all zeros, emit `{0}` instead of
-                # the explicit nested form. AVR-GCC's xmega linker script
-                # merges .rodata into .data; the explicit nested form forces
-                # GCC to emit a .rodata blob and memcpy from it at every
-                # `T x = T_init_default;` site (so the zeros end up in SRAM).
-                # `{0}` lets GCC emit a direct st-zero loop instead.
+                # If T_init_default would be all zeros, emit `{}` (GCC empty
+                # initializer extension) instead of the explicit nested form.
+                # AVR-GCC's xmega linker script merges .rodata into .data;
+                # the explicit nested form forces GCC to emit a .rodata blob
+                # and memcpy from it at every `T x = T_init_default;` site
+                # (so the zeros end up in SRAM). `{}` lets GCC emit a direct
+                # st-zero loop instead. We use `{}` rather than `{0}` to
+                # avoid -Wmissing-braces warnings on nested aggregates.
                 if _msg_init_default_is_zero(msg, self.dependencies):
-                    initializer = '{0}'
+                    initializer = '{}'
                 else:
                     initializer = msg.get_initializer(False)
                 yield '#define %-40s %s\n' % (identifier, initializer)
