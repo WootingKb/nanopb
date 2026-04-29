@@ -1448,6 +1448,61 @@ class Message(ProtoElement):
             parts.append(field.get_initializer(null_init))
         return '{' + ', '.join(parts) + '}'
 
+    def get_designated_initializer(self, dependencies):
+        '''Return a C99 designated brace initialiser containing only
+        fields whose default contributes non-zero bytes. Zero fields are
+        omitted (C semantics: any unspecified member is zero-initialised).
+        On AVR this lets GCC emit memset + direct stores instead of a
+        .rodata blob + memcpy, eliminating the SRAM cost.
+
+        Designated initialisers are still C99 compile-time constants, so
+        file-scope statics like `static T x = T_init_default;` keep working.
+
+        Falls back to the positional form for messages containing OneOfs
+        or REPEATED fields with non-zero defaults: their multi-member
+        struct layouts (tag+union, count+array) don't translate cleanly
+        to designators here.
+        '''
+        parts = []
+        for field in self.fields:
+            if isinstance(field, OneOf):
+                return self.get_initializer(False)
+
+            inner = field.get_initializer(False, inner_init_only=True)
+
+            if field.rules == 'OPTIONAL' and field.allocation == 'STATIC':
+                # C struct layout: `bool has_<X>; T <X>;`. Brace init
+                # positional form is `(true|false), inner`. Translate
+                # to two designators when either side is non-zero.
+                has_set = field.default is not None and field.default_has
+                value_zero = _field_init_is_zero(field, dependencies, set())
+                if not has_set and value_zero:
+                    continue
+                field_name = Globals.naming_style.var_name(field.name)
+                if has_set:
+                    has_name = Globals.naming_style.var_name(
+                        'has_' + str(field.name))
+                    parts.append('.%s = true' % has_name)
+                    parts.append('.%s = %s' % (field_name, inner))
+                else:
+                    parts.append('.%s = %s' % (field_name, inner))
+            elif field.rules == 'REPEATED':
+                # Repeated has a `<X>_count` companion; default count is 0.
+                # If the inner value happens to be non-zero (unusual for
+                # repeated defaults), bail out rather than try to designate
+                # an array.
+                if not _field_init_is_zero(field, dependencies, set()):
+                    return self.get_initializer(False)
+            else:
+                # REQUIRED or FIXARRAY: just the inner value.
+                if _field_init_is_zero(field, dependencies, set()):
+                    continue
+                field_name = Globals.naming_style.var_name(field.name)
+                parts.append('.%s = %s' % (field_name, inner))
+        if not parts:
+            return '{}'
+        return '{' + ', '.join(parts) + '}'
+
     def count_required_fields(self):
         '''Returns number of required fields inside this message'''
         count = 0
@@ -1770,40 +1825,89 @@ def check_recursive_dependencies(message, all_messages, root = None):
 
     return False
 
+def _field_init_is_zero(field, dependencies, _seen):
+    '''True iff this field's contribution to T_init_default is all zero.
+
+    Considers proto-level [default = X] annotations (a `[default=0]` or
+    `[default=false]` is still all-zero), nested submessages, enums, and
+    oneof wrappers. Conservative: returns False on anything ambiguous.
+    '''
+    if isinstance(field, OneOf):
+        # Brace init uses tag 0 + first-variant default; only the first
+        # variant's default matters for the "all-zero?" question.
+        if not field.fields:
+            return True
+        return _field_init_is_zero(field.fields[0], dependencies, _seen)
+
+    if field.pbtype in ('MESSAGE', 'MSG_W_CB'):
+        sub = dependencies.get(str(field.ctype))
+        if sub is None:
+            return False
+        return _msg_init_default_is_zero(sub, dependencies, _seen)
+
+    if field.pbtype in ('ENUM', 'UENUM'):
+        enum = dependencies.get(str(field.ctype))
+        if enum is None or not getattr(enum, 'values', None):
+            return False
+        if field.default is not None:
+            # field.default is `ctype + value-name` (a Names object); compare
+            # the trailing part to the enum value's trailing part.
+            default_part = (field.default.parts[-1]
+                            if hasattr(field.default, 'parts')
+                            else str(field.default))
+            for n, v in enum.values:
+                if str(n.parts[-1]) == str(default_part):
+                    return v == 0
+            return False
+        return min(v for _, v in enum.values) == 0
+
+    # Primitive: numeric / bool / string / bytes / fixed-length-bytes.
+    if field.default is None:
+        return True
+    d = field.default
+    if field.pbtype == 'STRING':
+        return d == ''
+    if field.pbtype in ('BYTES', 'FIXED_LENGTH_BYTES'):
+        try:
+            data = codecs.escape_decode(d)[0]
+            return all(b == 0 for b in data)
+        except Exception:
+            return False
+    if isinstance(d, bool):
+        return not d
+    if isinstance(d, (int, float)):
+        return d == 0
+    s = str(d).strip().rstrip('uULlfF')
+    if s.lower() in ('false', ''):
+        return True
+    try:
+        return int(s, 0) == 0
+    except (ValueError, TypeError):
+        pass
+    try:
+        return float(s) == 0.0
+    except (ValueError, TypeError):
+        pass
+    return False
+
+
 def _msg_init_default_is_zero(msg, dependencies, _seen=None):
     '''True iff T_init_default brace-initialiser is all zero bytes.
 
-    Walks submessage and enum types transitively: if any field has a non-zero
-    proto default, or recurses into a submessage with one, we return False.
-    Used to decide whether `T_init_default_s(target)` can be a plain memset
-    (no PROGMEM blob needed) or must do memcpy_P from a const default.
+    Recurses into submessages; walks enum and oneof fields. Used by the
+    generator to decide whether `_init_default` can be `{}` (which GCC
+    turns into a direct zero-loop) or needs designated initialisers.
     '''
     if _seen is None:
         _seen = set()
     name = str(msg.name)
     if name in _seen:
-        return True  # circular ref: assume zero, the cycle is itself a leaf
+        return True
     _seen = _seen | {name}
 
-    if msg.default_value(dependencies):
-        return False
-
     for field in msg.fields:
-        if field.pbtype in ('MESSAGE', 'MSG_W_CB'):
-            sub = dependencies.get(str(field.ctype))
-            if sub is None:
-                # Type not in deps (likely an external import). Be safe.
-                return False
-            if not _msg_init_default_is_zero(sub, dependencies, _seen):
-                return False
-        elif field.pbtype in ('ENUM', 'UENUM'):
-            # Brace init uses _T_MIN. If the enum's MIN value is non-zero,
-            # the init is not all-zero bytes.
-            enum = dependencies.get(str(field.ctype))
-            if enum is not None and getattr(enum, 'values', None):
-                min_val = min(v for _, v in enum.values)
-                if min_val != 0:
-                    return False
+        if not _field_init_is_zero(field, dependencies, _seen):
+            return False
     return True
 
 
@@ -2149,18 +2253,23 @@ class ProtoFile:
             yield '/* Initializer values for message structs */\n'
             for msg in self.messages:
                 identifier = Globals.naming_style.define_name('%s_init_default' % msg.name)
-                # If T_init_default would be all zeros, emit `{}` (GCC empty
-                # initializer extension) instead of the explicit nested form.
-                # AVR-GCC's xmega linker script merges .rodata into .data;
-                # the explicit nested form forces GCC to emit a .rodata blob
-                # and memcpy from it at every `T x = T_init_default;` site
-                # (so the zeros end up in SRAM). `{}` lets GCC emit a direct
-                # st-zero loop instead. We use `{}` rather than `{0}` to
-                # avoid -Wmissing-braces warnings on nested aggregates.
+                # AVR-GCC's xmega linker script merges .rodata into .data,
+                # so any positional brace init that contains non-zero values
+                # ends up forcing GCC to emit a .rodata blob and memcpy at
+                # every `T x = T_init_default;` site -- the constant lives
+                # in SRAM, not flash. We avoid that two ways:
+                #   - All-zero defaults: `{}` (GCC empty-init extension)
+                #     lets GCC emit a direct st-zero loop, no blob.
+                #   - Mixed defaults: emit C99 designated initialisers
+                #     listing only the non-zero fields. GCC then emits a
+                #     memset + a few direct stores, again no .rodata blob.
+                # Designated initialisers are still compile-time constants,
+                # so file-scope statics like `static T x = T_init_default;`
+                # keep working without changes.
                 if _msg_init_default_is_zero(msg, self.dependencies):
                     initializer = '{}'
                 else:
-                    initializer = msg.get_initializer(False)
+                    initializer = msg.get_designated_initializer(self.dependencies)
                 yield '#define %-40s %s\n' % (identifier, initializer)
                 unmangledName = self.manglenames.unmangle(msg.name)
                 if unmangledName:
